@@ -65,7 +65,7 @@ enum ShellCommands {
     // MARK: - Shell Quoting
 
     static func shellSingleQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: #"'\"'\"'"#) + "'"
+        "'" + value.replacingOccurrences(of: "'", with: #"'"'"'"#) + "'"
     }
 
     static func appleScriptDoShellScript(_ command: String, administratorPrivileges: Bool) -> String {
@@ -147,17 +147,19 @@ enum ShellCommands {
         """
     }
 
-    static func makeBackupZoomDataCommand() -> String {
+    static func makeBackupZoomDataCommand(homeDirectory: String) -> String {
         let timestamp = ISO8601DateFormatter().string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
+        let home = shellSingleQuote(homeDirectory)
         return """
-        backup_dir="$HOME/Library/Application Support/1132Fixer/Backups/\(timestamp)"
+        home=\(home)
+        backup_dir="$home/Library/Application Support/1132Fixer/Backups/\(timestamp)"
         mkdir -p "$backup_dir"
         for src in \
-          "$HOME/Library/Application Support/zoom.us" \
-          "$HOME/Library/Caches/us.zoom.xos" \
-          "$HOME/Library/Preferences/us.zoom.xos.plist" \
-          "$HOME/Library/Saved Application State/us.zoom.xos.savedState"; do
+          "$home/Library/Application Support/zoom.us" \
+          "$home/Library/Caches/us.zoom.xos" \
+          "$home/Library/Preferences/us.zoom.xos.plist" \
+          "$home/Library/Saved Application State/us.zoom.xos.savedState"; do
           [ -e "$src" ] && cp -a "$src" "$backup_dir/" 2>/dev/null || true
         done
         echo "$backup_dir"
@@ -228,7 +230,7 @@ enum ShellCommands {
         let vpnPrefixes = ["utun", "ipsec", "ppp", "tun", "tap"]
 
         if vpnPrefixes.contains(where: normalized.hasPrefix) {
-            throw NSError(domain: "1132Fixer", code: 1, userInfo: [NSLocalizedDescriptionKey: """
+            throw NSError(domain: "1132Fixer", code: vpnDetectedErrorCode, userInfo: [NSLocalizedDescriptionKey: """
 VPN detected on interface '\(interfaceName)'. \
 MAC spoofing cannot work while a VPN is active because the VPN tunnel hides your real network interface. \
 Turn off your VPN, wait a few seconds for your normal connection to restore, and run Start Zoom again.
@@ -287,9 +289,9 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
             guard !line.isEmpty else { continue }
 
             if line.hasPrefix("("), let closingParen = line.firstIndex(of: ")"), line.index(after: closingParen) < line.endIndex {
-                let nameStart = line.index(after: closingParen)
-                let serviceName = line[nameStart...].trimmingCharacters(in: .whitespaces)
-                if !serviceName.isEmpty && !serviceName.hasPrefix("*") {
+                let serviceName = line[line.index(after: closingParen)...].trimmingCharacters(in: .whitespaces)
+                let isDisabled = line.hasPrefix("(*")
+                if !serviceName.isEmpty && !isDisabled {
                     pendingServiceName = serviceName
                 } else {
                     pendingServiceName = nil
@@ -333,9 +335,7 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
         return isAppleSilicon && isMacOS14OrLater
     }
 
-    static func isMacSpoofingDisabledForCurrentOS() -> Bool {
-        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 14
-    }
+    static let vpnDetectedErrorCode = 100
 
     // MARK: - Private Wi-Fi Address (Rotating MAC)
 

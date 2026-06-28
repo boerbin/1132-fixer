@@ -148,7 +148,7 @@ final class AppViewModel: ObservableObject {
         lastRunResults = nil
         initProgress(steps: [
             ("closeZoom", "Close Zoom"),
-            ("network", ShellCommands.isMacSpoofingDisabledForCurrentOS() ? "Network Check" : "MAC Spoof & Network"),
+            ("network", "MAC Spoof & Network"),
             ("backup", "Backup State"),
             ("resetData", "Clear Local State"),
             ("dns", "DNS Flush"),
@@ -178,11 +178,9 @@ final class AppViewModel: ObservableObject {
             }
 
             // 2. Network handling
-            self.workflowState = ShellCommands.isMacSpoofingDisabledForCurrentOS() ? .checkingNetwork : .spoofingMAC
+            self.workflowState = .spoofingMAC
             self.markStepRunning("network")
-            self.appendLog(ShellCommands.isMacSpoofingDisabledForCurrentOS()
-                ? "Step: Check active network; MAC spoofing is disabled on macOS 14+"
-                : "Step: Spoof MAC and reconnect active network (admin prompt expected)")
+            self.appendLog("Step: Spoof MAC and reconnect active network (admin prompt expected)")
             let macSpoofResult: MACSpoofResult
             do {
                 macSpoofResult = try await self.spoofMACAndReconnectActiveInterface()
@@ -193,14 +191,14 @@ final class AppViewModel: ObservableObject {
                 }
                 results.append(.init(
                     id: "network",
-                    name: ShellCommands.isMacSpoofingDisabledForCurrentOS() ? "Network Check" : "MAC Spoof & Network",
+                    name: "MAC Spoof & Network",
                     succeeded: !macSpoofResult.hasWarning,
                     detail: macSpoofResult.summary
                 ))
             } catch {
                 macSpoofResult = MACSpoofResult(summary: "Network step skipped: \(error.localizedDescription)", hasWarning: true, wasSkipped: true)
                 self.markStepDone("network", succeeded: false)
-                results.append(.init(id: "network", name: "Network Check", succeeded: false, detail: error.localizedDescription))
+                results.append(.init(id: "network", name: "MAC Spoof & Network", succeeded: false, detail: error.localizedDescription))
             }
 
             // 3. Backup Zoom state
@@ -211,7 +209,7 @@ final class AppViewModel: ObservableObject {
                 let output = try await self.runProcess(
                     stepName: "Backup Zoom state",
                     executable: Constants.bashPath,
-                    arguments: ["-c", ShellCommands.makeBackupZoomDataCommand()],
+                    arguments: ["-c", ShellCommands.makeBackupZoomDataCommand(homeDirectory: NSHomeDirectory())],
                     timeout: 30
                 )
                 let backupPath = output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -418,12 +416,10 @@ final class AppViewModel: ObservableObject {
 
                 if let kind = try? ShellCommands.classifySupportedInterface(hardwarePortName: portName) {
                     results.append("Interface type: \(kind.rawValue)")
-                    if ShellCommands.isMacSpoofingDisabledForCurrentOS() {
-                        results.append("MAC spoofing: Disabled on macOS 14+")
-                    } else if kind == .wifi && ShellCommands.isMacSpoofingBlockedOnWiFi() {
-                        results.append("MAC spoofing: BLOCKED (Apple Silicon + macOS 14+)")
+                    if kind == .wifi && ShellCommands.isMacSpoofingBlockedOnWiFi() {
+                        results.append("MAC spoofing: Rotating Private Wi-Fi Address (Apple Silicon + macOS 14+)")
                     } else {
-                        results.append("MAC spoofing: Available")
+                        results.append("MAC spoofing: Available (traditional)")
                     }
                 }
             } catch {
@@ -441,6 +437,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func runPreflight() {
+        guard preflight.status != .loading else { return }
         preflight = PreflightInfo(status: .loading, checks: [])
         Task {
             var checks: [PreflightInfo.Check] = []
@@ -484,9 +481,17 @@ final class AppViewModel: ObservableObject {
 
                 checks.append(.init(id: "iface", label: "Active Interface", value: "\(portName) (\(device))", isWarning: false))
                 checks.append(.init(id: "vpn", label: "VPN", value: "Not detected", isWarning: false))
+
+                if let kind = try? ShellCommands.classifySupportedInterface(hardwarePortName: portName) {
+                    if kind == .wifi && ShellCommands.isMacSpoofingBlockedOnWiFi() {
+                        checks.append(.init(id: "macspoof", label: "MAC Spoofing", value: "Rotating Private Wi-Fi Address", isWarning: false))
+                    } else {
+                        checks.append(.init(id: "macspoof", label: "MAC Spoofing", value: "Available (traditional)", isWarning: false))
+                    }
+                }
             } catch {
-                let msg = error.localizedDescription
-                if msg.contains("VPN detected") {
+                let nsError = error as NSError
+                if nsError.domain == Constants.errorDomain && nsError.code == ShellCommands.vpnDetectedErrorCode {
                     checks.append(.init(id: "vpn", label: "VPN", value: "Active (turn off before running)", isWarning: true))
                 } else {
                     checks.append(.init(id: "iface", label: "Active Interface", value: "Could not detect", isWarning: true))
@@ -495,13 +500,6 @@ final class AppViewModel: ObservableObject {
 
             // Admin prompts expected (DNS flush needs admin; MAC spoofing on supported macOS also needs admin)
             checks.append(.init(id: "admin", label: "Admin Prompts", value: "Expected", isWarning: false))
-
-            // MAC spoofing availability
-            if ShellCommands.isMacSpoofingDisabledForCurrentOS() {
-                checks.append(.init(id: "macspoof", label: "MAC Spoofing", value: "Disabled on macOS 14+", isWarning: false))
-            } else if ShellCommands.isMacSpoofingBlockedOnWiFi() {
-                checks.append(.init(id: "macspoof", label: "MAC Spoofing", value: "Blocked on Wi-Fi (Apple Silicon + macOS 14+)", isWarning: true))
-            }
 
             preflight = PreflightInfo(status: .ready, checks: checks)
         }
@@ -517,8 +515,8 @@ final class AppViewModel: ObservableObject {
         appendLog(text)
     }
 
-    func exportDiagnostics(appVersion: String) {
-        let diagnostics = makeDiagnosticsExport(appVersion: appVersion)
+    func exportDiagnostics(appVersion: String) async {
+        let diagnostics = await makeDiagnosticsExport(appVersion: appVersion)
 
         let panel = NSSavePanel()
         panel.nameFieldStringValue = diagnostics.fileName
@@ -535,7 +533,7 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    func makeBugReportDraft(appVersion: String) -> BugReportDraft {
+    func makeBugReportDraft(appVersion: String) async -> BugReportDraft {
         let now = Date()
         let title = "Bug Report \(Self.bugTitleFormatter.string(from: now))"
         let timestamp = Self.logTimestampFormatter.string(from: now)
@@ -549,7 +547,7 @@ Architecture: \(architecture)
 Timestamp: \(timestamp)
 Last action status: \(lastStatus)
 """
-        let diagnostics = makeDiagnosticsExport(appVersion: appVersion)
+        let diagnostics = await makeDiagnosticsExport(appVersion: appVersion)
         return BugReportDraft(
             title: title,
             systemInfo: systemInfo,
@@ -558,7 +556,7 @@ Last action status: \(lastStatus)
         )
     }
 
-    private func makeDiagnosticsExport(appVersion: String, maxLogLines: Int? = nil) -> (fileName: String, content: String) {
+    private func makeDiagnosticsExport(appVersion: String, maxLogLines: Int? = nil) async -> (fileName: String, content: String) {
         let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
         let arch = ShellCommands.machineArchitecture()
         let lastStatus = inferLastActionStatus()
@@ -572,7 +570,8 @@ Last action status: \(lastStatus)
         lines.append("Architecture: \(arch)")
         lines.append("Last action status: \(lastStatus)")
         lines.append("")
-        lines.append(contentsOf: DiagnosticsCollector.makeSnapshot())
+        let snapshot = await Task.detached { DiagnosticsCollector.makeSnapshot() }.value
+        lines.append(contentsOf: snapshot)
         lines.append("")
 
         if let results = lastRunResults {
@@ -666,14 +665,6 @@ Last action status: \(lastStatus)
 
     private func spoofMACAndReconnectActiveInterface() async throws -> MACSpoofResult {
         let interface = try await resolveActiveSupportedInterface()
-
-        if ShellCommands.isMacSpoofingDisabledForCurrentOS() {
-            return MACSpoofResult(
-                summary: "MAC spoofing is disabled on macOS 14 and later because the old spoofing method no longer works reliably. Active network: \(interface.kind.rawValue) (\(interface.device), service: \(interface.networkService)).",
-                hasWarning: false,
-                wasSkipped: true
-            )
-        }
 
         if interface.kind == .wifi && ShellCommands.isMacSpoofingBlockedOnWiFi() {
             return try await resetPrivateWiFiAddressAndReconnect(networkService: interface.networkService, device: interface.device)
@@ -877,10 +868,6 @@ If your network connection is disrupted after this step:
             networkService: networkService,
             kind: kind
         )
-    }
-
-    private func makeLaunchZoomCommand() -> String {
-        ShellCommands.makeLaunchZoomCommand(zoomBinaryPath: zoomBinaryPath)
     }
 
     // MARK: - Zoom Location
@@ -1119,7 +1106,7 @@ struct ContentView: View {
                     websiteURL: websiteURL,
                     onReportBug: { showBugReportForm = true },
                     isReportBugDisabled: isReportingBug,
-                    onExportDiagnostics: { vm.exportDiagnostics(appVersion: appVersion) },
+                    onExportDiagnostics: { Task { await vm.exportDiagnostics(appVersion: appVersion) } },
                     appVersion: appVersion
                 )
 
@@ -1219,7 +1206,11 @@ struct ContentView: View {
                 email: $bugReportEmail,
                 message: $bugReportMessage,
                 isSubmitting: isReportingBug,
-                onCancel: { showBugReportForm = false },
+                onCancel: {
+                    showBugReportForm = false
+                    bugReportEmail = ""
+                    bugReportMessage = ""
+                },
                 onSubmit: {
                     Task {
                         await reportBug(email: bugReportEmail, message: bugReportMessage)
@@ -1236,7 +1227,7 @@ struct ContentView: View {
         defer { isReportingBug = false }
 
         vm.logMessage("=== Report a Bug ===")
-        let draft = vm.makeBugReportDraft(appVersion: appVersion)
+        let draft = await vm.makeBugReportDraft(appVersion: appVersion)
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
         let reportMessage = trimmedMessage.isEmpty ? "No user message provided." : trimmedMessage
@@ -1251,11 +1242,13 @@ struct ContentView: View {
                 diagnosticsData: draft.diagnosticsData
             )
             vm.logMessage("Bug report submitted successfully.")
+            vm.logMessage("=== Completed ===")
             showBugReportForm = false
             bugReportEmail = ""
             bugReportMessage = ""
         } catch {
             vm.logMessage("Bug report failed: \(error.localizedDescription)")
+            vm.logMessage("=== Failed ===")
         }
     }
 }

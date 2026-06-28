@@ -28,7 +28,7 @@ enum DiagnosticsCollector {
             "Zoom build: \(zoomBundle?.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown")",
             "Zoom process running: \(yesNo(processIsRunning("zoom.us")))",
             "Zoom capture helper running: \(processIsRunning("caphost") || processIsRunning("CptHost") ? "yes" : "no")",
-            "MAC spoofing enabled by OS policy: \(yesNo(!ShellCommands.isMacSpoofingDisabledForCurrentOS()))",
+            "Wi-Fi MAC spoofing blocked (Apple Silicon + macOS 14+): \(yesNo(ShellCommands.isMacSpoofingBlockedOnWiFi()))",
         ]
 
         lines.append(contentsOf: networkSnapshot())
@@ -102,8 +102,10 @@ enum DiagnosticsCollector {
     }
 
     private static func formatDuration(_ seconds: TimeInterval) -> String {
-        let hours = Int(seconds) / 3_600
-        let minutes = (Int(seconds) % 3_600) / 60
-        return "\(hours)h \(minutes)m"
+        let total = Int(seconds)
+        let hours = total / 3_600
+        let minutes = (total % 3_600) / 60
+        let secs = total % 60
+        return "\(hours)h \(minutes)m \(secs)s"
     }
 }

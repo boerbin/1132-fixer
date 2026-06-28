@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import _132Fixer
 
@@ -162,6 +163,20 @@ struct ShellCommandsTests {
         #expect(result["en1"] == "Thunderbolt Ethernet Slot 1")
     }
 
+    @Test func parseNetworkServiceOrderSkipsDisabled() {
+        let output = """
+        An asterisk (*) denotes that a network service is disabled.
+        (1) Wi-Fi
+        (Hardware Port: Wi-Fi, Device: en0)
+
+        (*2) Thunderbolt Ethernet
+        (Hardware Port: Thunderbolt Ethernet, Device: en1)
+        """
+        let result = ShellCommands.parseNetworkServiceOrder(from: output)
+        #expect(result["en0"] == "Wi-Fi")
+        #expect(result["en1"] == nil)
+    }
+
     // MARK: - AppleScript Generation
 
     @Test func appleScriptDoShellScript() {
@@ -187,6 +202,17 @@ struct ShellCommandsTests {
         #expect(throws: (any Error).self) { try ShellCommands.ensureVPNIsNotActive(interfaceName: "ipsec0") }
         try! ShellCommands.ensureVPNIsNotActive(interfaceName: "en0")
         try! ShellCommands.ensureVPNIsNotActive(interfaceName: "en1")
+    }
+
+    @Test func vpnErrorHasSpecificCode() {
+        do {
+            try ShellCommands.ensureVPNIsNotActive(interfaceName: "utun0")
+            Issue.record("Expected throw")
+        } catch {
+            let nsError = error as NSError
+            #expect(nsError.domain == "1132Fixer")
+            #expect(nsError.code == ShellCommands.vpnDetectedErrorCode)
+        }
     }
 
     // MARK: - Spoof Command Generation
