@@ -328,4 +328,110 @@ struct ShellCommandsTests {
         #expect(!arch.isEmpty)
         #expect(arch == "arm64" || arch == "x86_64")
     }
+
+    // MARK: - Zoom Instance Model
+
+    @Test func zoomInstanceDefaultIsMarkedDefaultWithNilHomeOverride() {
+        let instance = ZoomInstance.default
+        #expect(instance.id == ZoomInstance.defaultID)
+        #expect(instance.isDefault)
+        #expect(instance.bundleIdentifier == ZoomInstance.defaultBundleIdentifier)
+        #expect(instance.homeDirectoryOverride == nil)
+        #expect(instance.effectiveHomeDirectory == NSHomeDirectory())
+    }
+
+    @Test func zoomInstanceBinaryPathDerivedFromAppPath() {
+        let instance = ZoomInstance(
+            id: "instance-2",
+            label: "Second Instance",
+            appPath: "/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/zoom.us.app",
+            bundleIdentifier: "us.zoom.xos.instance-2",
+            isDefault: false,
+            homeDirectoryOverride: "/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/Home"
+        )
+        #expect(instance.binaryPath == "/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/zoom.us.app/Contents/MacOS/zoom.us")
+        #expect(instance.effectiveHomeDirectory == instance.homeDirectoryOverride)
+    }
+
+    // MARK: - Instance-Scoped Stop Command
+
+    @Test func makeStopZoomProcessesCommandUnscopedMatchesGlobalStopZoom() {
+        #expect(ShellCommands.makeStopZoomProcessesCommand(scopedToBundlePath: nil) == ShellCommands.stopZoom)
+    }
+
+    @Test func makeStopZoomProcessesCommandScopedUsesPathBasedPgrep() {
+        let cmd = ShellCommands.makeStopZoomProcessesCommand(scopedToBundlePath: "/Users/me/Apps/zoom-instance2.app")
+        #expect(cmd.contains("pgrep -f"))
+        #expect(cmd.contains("'/Users/me/Apps/zoom-instance2.app'"))
+        #expect(!cmd.contains(#"pgrep -x "zoom.us""#))
+        #expect(!cmd.contains("killall"))
+    }
+
+    // MARK: - Instance-Scoped Launch Command
+
+    @Test func makeLaunchZoomCommandDefaultParamsMatchLegacyBehavior() {
+        let legacy = ShellCommands.makeLaunchZoomCommand(zoomBinaryExists: true)
+        let withDefaults = ShellCommands.makeLaunchZoomCommand(zoomBinaryPath: ShellCommands.zoomBinaryPath, zoomBinaryExists: true)
+        #expect(legacy == withDefaults)
+        #expect(legacy.contains(#"/usr/bin/pgrep -x "zoom.us" >/dev/null 2>&1"#))
+        #expect(legacy.contains(": # no HOME override; using the inherited environment"))
+    }
+
+    @Test func makeLaunchZoomCommandWithHomeDirectoryExportsHome() {
+        let cmd = ShellCommands.makeLaunchZoomCommand(
+            zoomBinaryPath: ShellCommands.zoomBinaryPath,
+            zoomBinaryExists: true,
+            homeDirectory: "/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/Home"
+        )
+        #expect(cmd.contains("export HOME="))
+        #expect(cmd.contains("'/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/Home'"))
+    }
+
+    @Test func makeLaunchZoomCommandWithStopScopeUsesPathBasedMatching() {
+        let bundlePath = "/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/zoom.us.app"
+        let cmd = ShellCommands.makeLaunchZoomCommand(
+            zoomBinaryPath: ShellCommands.zoomBinaryPath(forAppPath: bundlePath),
+            zoomBinaryExists: true,
+            stopScopeBundlePath: bundlePath
+        )
+        #expect(cmd.contains("pgrep -f"))
+        #expect(cmd.contains("'\(bundlePath)'"))
+        #expect(!cmd.contains(#"pgrep -x "zoom.us""#))
+        #expect(cmd.contains("Launch mode: persistentSandbox"))
+        #expect(cmd.contains("/usr/bin/sandbox-exec"))
+        #expect(!cmd.contains(#"/usr/bin/open -a "zoom.us""#))
+    }
+
+    // MARK: - Bundle Duplication & Signing
+
+    @Test func makeDuplicateAndSignZoomBundleCommandStripsXattrsBeforeSigning() {
+        let cmd = ShellCommands.makeDuplicateAndSignZoomBundleCommand(
+            sourceAppPath: "/Applications/zoom.us.app",
+            destinationAppPath: "/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/zoom.us.app",
+            newBundleIdentifier: "us.zoom.xos.instance-2",
+            newDisplayName: "Second Instance"
+        )
+        #expect(cmd.contains("/usr/bin/xattr -cr"))
+        let xattrRange = cmd.range(of: "/usr/bin/xattr -cr")
+        let codesignRange = cmd.range(of: "/usr/bin/codesign --force --deep -s -")
+        #expect(xattrRange != nil && codesignRange != nil)
+        if let xattrRange, let codesignRange {
+            #expect(xattrRange.lowerBound < codesignRange.lowerBound, "xattr must be stripped before signing")
+        }
+        #expect(cmd.contains("CFBundleIdentifier"))
+        #expect(cmd.contains("'us.zoom.xos.instance-2'"))
+        #expect(cmd.contains("codesign --verify"))
+    }
+
+    // MARK: - Instance Home Directory Preparation
+
+    @Test func makePrepareInstanceHomeDirectoryCommandSymlinksSharedFolders() {
+        let cmd = ShellCommands.makePrepareInstanceHomeDirectoryCommand(
+            homeDirectory: "/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/Home",
+            realHomeDirectory: "/Users/me"
+        )
+        #expect(cmd.contains("Library/Application Support"))
+        #expect(cmd.contains("Desktop Documents Downloads Movies"))
+        #expect(cmd.contains("/bin/ln -s"))
+    }
 }

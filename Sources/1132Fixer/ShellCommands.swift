@@ -48,6 +48,64 @@ enum ZoomLocation {
     }
 }
 
+/// Represents one Zoom client 1132 Fixer can manage. The default instance
+/// reproduces today's single-instance behavior exactly (real `$HOME`, the
+/// `us.zoom.xos` bundle id, global process matching). Additional instances
+/// are duplicated/ad-hoc-signed copies of the Zoom bundle with a rewritten
+/// `CFBundleIdentifier` (required to defeat Zoom's own single-instance lock)
+/// and an isolated `$HOME`, so their Zoom login/data state does not collide
+/// with the default instance or with each other.
+struct ZoomInstance: Identifiable, Codable, Equatable {
+    static let defaultID = "default"
+    static let defaultBundleIdentifier = "us.zoom.xos"
+
+    let id: String
+    var label: String
+    var appPath: String
+    var bundleIdentifier: String
+    var isDefault: Bool
+    /// `nil` for the default instance (uses the real `NSHomeDirectory()`).
+    var homeDirectoryOverride: String?
+
+    var binaryPath: String { ShellCommands.zoomBinaryPath(forAppPath: appPath) }
+
+    var effectiveHomeDirectory: String {
+        homeDirectoryOverride ?? NSHomeDirectory()
+    }
+
+    static var `default`: ZoomInstance {
+        ZoomInstance(
+            id: defaultID,
+            label: "Default",
+            appPath: ZoomLocation.appPath,
+            bundleIdentifier: defaultBundleIdentifier,
+            isDefault: true,
+            homeDirectoryOverride: nil
+        )
+    }
+}
+
+/// Persists additional (non-default) `ZoomInstance` definitions across
+/// launches. The default instance is never stored here — it is always
+/// derived live from `ZoomLocation`.
+enum ZoomInstanceStore {
+    private static let defaultsKey = "zoomInstances"
+
+    static func load() -> [ZoomInstance] {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+              let decoded = try? JSONDecoder().decode([ZoomInstance].self, from: data)
+        else {
+            return []
+        }
+        return decoded
+    }
+
+    static func save(_ additionalInstances: [ZoomInstance]) {
+        guard let data = try? JSONEncoder().encode(additionalInstances) else { return }
+        UserDefaults.standard.set(data, forKey: defaultsKey)
+    }
+}
+
 enum ShellCommands {
     static let bashPath = "/bin/bash"
     static let osascriptPath = "/usr/bin/osascript"
@@ -493,7 +551,47 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
         makeLaunchZoomCommand(zoomBinaryPath: zoomBinaryPath, zoomBinaryExists: zoomBinaryExists)
     }
 
-    static func makeLaunchZoomCommand(zoomBinaryPath: String, zoomBinaryExists: Bool) -> String {
+    /// Stops Zoom processes. With `scopedToBundlePath == nil` this is
+    /// identical to `stopZoom` (matches any "zoom.us"/"caphost"/"CptHost"
+    /// process by name, i.e. every Zoom instance on the system) — the
+    /// default instance's behavior is unchanged. When scoped to a bundle
+    /// path, only processes launched from that specific instance's `.app`
+    /// bundle are targeted (matched via `pgrep -f` against the full command
+    /// line, since a duplicated instance's binary/helper processes are
+    /// always invoked with their bundle's absolute path), leaving every
+    /// other running instance untouched.
+    static func makeStopZoomProcessesCommand(scopedToBundlePath bundlePath: String?) -> String {
+        guard let bundlePath else {
+            return stopZoom
+        }
+        let quotedPath = shellSingleQuote(bundlePath)
+        return """
+        zoom_instance_pids="$(/usr/bin/pgrep -f \(quotedPath) 2>/dev/null)"
+        if [ -n "$zoom_instance_pids" ]; then
+          kill $zoom_instance_pids 2>/dev/null || true
+          echo "Zoom instance was running and has been closed."
+          for i in {1..10}; do
+            zoom_instance_pids="$(/usr/bin/pgrep -f \(quotedPath) 2>/dev/null)"
+            if [ -z "$zoom_instance_pids" ]; then
+              break
+            fi
+            /bin/sleep 0.5
+          done
+          zoom_instance_pids="$(/usr/bin/pgrep -f \(quotedPath) 2>/dev/null)"
+          if [ -n "$zoom_instance_pids" ]; then
+            kill -9 $zoom_instance_pids 2>/dev/null || true
+            /bin/sleep 1
+          fi
+        fi
+        """
+    }
+
+    static func makeLaunchZoomCommand(
+        zoomBinaryPath: String,
+        zoomBinaryExists: Bool,
+        homeDirectory: String? = nil,
+        stopScopeBundlePath: String? = nil
+    ) -> String {
         guard zoomBinaryExists else {
             return """
             echo "Launch mode: sandboxRequiredMissingBinary"
@@ -503,6 +601,11 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
         }
 
         let encodedProfile = Data(zoomSandboxProfile.utf8).base64EncodedString()
+        let homeExportSnippet = homeDirectory.map { "export HOME=\(shellSingleQuote($0))" }
+            ?? ": # no HOME override; using the inherited environment"
+        let processPresentCheck = stopScopeBundlePath.map { "/usr/bin/pgrep -f \(shellSingleQuote($0)) >/dev/null 2>&1" }
+            ?? #"/usr/bin/pgrep -x "zoom.us" >/dev/null 2>&1"#
+        let stopProcessesBody = makeStopZoomProcessesCommand(scopedToBundlePath: stopScopeBundlePath)
         return """
         /bin/bash -c '
         set -u
@@ -515,13 +618,17 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
           /bin/rm -f "$profile_path"
         }
 
+        zoom_process_present() {
+          \(processPresentCheck)
+        }
+
         wait_for_sandboxed_zoom_stability() {
           required_consecutive="$1"
           max_attempts="$2"
           i=0
           stable=0
           while [ "$i" -lt "$max_attempts" ]; do
-            if /usr/bin/pgrep -x "zoom.us" >/dev/null 2>&1; then
+            if zoom_process_present; then
               stable=$((stable + 1))
               if [ "$stable" -ge "$required_consecutive" ]; then
                 return 0
@@ -536,28 +643,12 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
         }
 
         stop_zoom_processes() {
-          zoom_processes="zoom.us caphost CptHost"
-          if /usr/bin/pgrep -x "zoom.us" >/dev/null 2>&1 || /usr/bin/pgrep -x "caphost" >/dev/null 2>&1 || /usr/bin/pgrep -x "CptHost" >/dev/null 2>&1; then
-            for proc in $zoom_processes; do
-              /usr/bin/killall "$proc" 2>/dev/null || true
-            done
-            for i in {1..6}; do
-              if ! /usr/bin/pgrep -x "zoom.us" >/dev/null 2>&1 && ! /usr/bin/pgrep -x "caphost" >/dev/null 2>&1 && ! /usr/bin/pgrep -x "CptHost" >/dev/null 2>&1; then
-                break
-              fi
-              /bin/sleep 0.5
-            done
-            if /usr/bin/pgrep -x "zoom.us" >/dev/null 2>&1 || /usr/bin/pgrep -x "caphost" >/dev/null 2>&1 || /usr/bin/pgrep -x "CptHost" >/dev/null 2>&1; then
-              for proc in $zoom_processes; do
-                /usr/bin/killall -9 "$proc" 2>/dev/null || true
-              done
-              /bin/sleep 1
-            fi
-          fi
+          \(stopProcessesBody)
         }
 
         trap cleanup EXIT
         /bin/echo "$encoded_profile" | /usr/bin/base64 --decode > "$profile_path" || exit 1
+        \(homeExportSnippet)
 
         # Sandbox mode is required for 1132 Fixer. Normal Zoom launch mode does
         # not work for this workflow, so there is intentionally no open -a
@@ -568,7 +659,7 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
         sandbox_pid=$!
         /bin/sleep 1
 
-        if /bin/kill -0 "$sandbox_pid" 2>/dev/null || /usr/bin/pgrep -x "zoom.us" >/dev/null 2>&1; then
+        if /bin/kill -0 "$sandbox_pid" 2>/dev/null || zoom_process_present; then
           echo "Heuristic: sandbox launch started"
         else
           echo "Heuristic: sandbox launch started = no"
@@ -588,6 +679,91 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
         echo "Heuristic: sandbox launch stabilized = no"
         exit 1
         '
+        """
+    }
+
+    // MARK: - Multi-Instance Provisioning
+
+    /// Duplicates `zoom.us.app`, rewrites its `CFBundleIdentifier` (required
+    /// to defeat Zoom's own single-instance lock — verified empirically: an
+    /// unmodified duplicate refuses to run as a second instance, while a
+    /// bundle-id-rewritten one runs as a fully independent process), and
+    /// ad-hoc re-signs it since any bundle content change invalidates
+    /// Zoom's original Developer ID signature.
+    ///
+    /// `xattr -cr` before signing is required: `cp -R` from `/Applications`
+    /// carries over a `com.apple.provenance` extended attribute that makes
+    /// `codesign` fail with "resource fork ... not allowed" otherwise.
+    ///
+    /// The result is only ad-hoc signed, so Gatekeeper would reject it if
+    /// opened via Finder/`open` (confirmed with `spctl`) — this is only safe
+    /// because the app is launched directly via `sandbox-exec`, which execs
+    /// the binary without going through Launch Services/Gatekeeper.
+    static func makeDuplicateAndSignZoomBundleCommand(
+        sourceAppPath: String,
+        destinationAppPath: String,
+        newBundleIdentifier: String,
+        newDisplayName: String
+    ) -> String {
+        let source = shellSingleQuote(sourceAppPath)
+        let destination = shellSingleQuote(destinationAppPath)
+        let destinationParent = shellSingleQuote((destinationAppPath as NSString).deletingLastPathComponent)
+        let plistPath = shellSingleQuote((destinationAppPath as NSString).appendingPathComponent("Contents/Info.plist"))
+        let bundleID = shellSingleQuote(newBundleIdentifier)
+        let displayName = shellSingleQuote(newDisplayName)
+
+        return """
+        set -e
+        source_app=\(source)
+        destination_app=\(destination)
+        destination_parent=\(destinationParent)
+        plist_path=\(plistPath)
+        new_bundle_id=\(bundleID)
+        new_display_name=\(displayName)
+
+        if [ ! -d "$source_app" ]; then
+          echo "Error: Source Zoom app not found at $source_app" >&2
+          exit 1
+        fi
+
+        /bin/mkdir -p "$destination_parent"
+        /bin/rm -rf "$destination_app"
+        /bin/cp -R "$source_app" "$destination_app"
+
+        # Strip extended attributes (e.g. com.apple.provenance) copied from
+        # the source bundle; codesign refuses to sign a bundle carrying them.
+        /usr/bin/xattr -cr "$destination_app"
+
+        /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $new_bundle_id" "$plist_path"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleName $new_display_name" "$plist_path" 2>/dev/null || true
+        /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $new_display_name" "$plist_path" 2>/dev/null || true
+
+        /usr/bin/codesign --remove-signature "$destination_app" 2>/dev/null || true
+        /usr/bin/codesign --force --deep -s - "$destination_app"
+        /usr/bin/codesign --verify --deep --strict "$destination_app"
+
+        echo "$destination_app"
+        """
+    }
+
+    /// Creates the isolated `$HOME` directory a duplicated Zoom instance
+    /// launches with, so its login/data state (Application Support, Caches,
+    /// Preferences, Logs, Saved Application State) never collides with the
+    /// real home directory or another instance's. File-picker-relevant
+    /// folders are symlinked back to the real home so Zoom's Open/Save
+    /// dialogs still see the user's actual files.
+    static func makePrepareInstanceHomeDirectoryCommand(homeDirectory: String, realHomeDirectory: String) -> String {
+        let home = shellSingleQuote(homeDirectory)
+        let realHome = shellSingleQuote(realHomeDirectory)
+        return """
+        home=\(home)
+        real_home=\(realHome)
+        /bin/mkdir -p "$home/Library/Application Support" "$home/Library/Caches" "$home/Library/Preferences" "$home/Library/Logs" "$home/Library/Saved Application State"
+        for shared in Desktop Documents Downloads Movies; do
+          if [ ! -e "$home/$shared" ]; then
+            /bin/ln -s "$real_home/$shared" "$home/$shared" 2>/dev/null || true
+          fi
+        done
         """
     }
 }

@@ -144,6 +144,15 @@ final class AppViewModel: ObservableObject {
     /// The effective `zoom.us.app` bundle path (default or user-selected).
     var zoomAppPath: String { ZoomLocation.appPath }
 
+    /// Zoom instances 1132 Fixer knows about. Always includes the default
+    /// instance (today's single Zoom, unchanged behavior); additional
+    /// instances are duplicated/re-signed copies started via
+    /// `startSecondZoomInstance()`. See AGENTS.md — every instance must
+    /// still launch through sandbox-exec; there is no non-sandboxed path.
+    @Published var instances: [ZoomInstance] = {
+        [ZoomInstance.default] + ZoomInstanceStore.load()
+    }()
+
     func startZoom() {
         lastRunResults = nil
         initProgress(steps: [
@@ -325,6 +334,171 @@ final class AppViewModel: ObservableObject {
             let header = allSucceeded
                 ? "All steps completed successfully."
                 : "Completed with warnings: \(failedSteps.joined(separator: ", "))"
+
+            return header + "\n" + summaryParts
+                .joined(separator: "\n")
+        }
+    }
+
+    // MARK: - Second Zoom Instance (Advanced)
+
+    /// The definition for the one additional instance this Phase-1 UI
+    /// supports, creating it if it hasn't been provisioned yet. Stored under
+    /// `~/Library/Application Support/1132Fixer/ZoomInstances/instance-2`,
+    /// outside `/Applications` so provisioning/teardown never needs admin
+    /// rights and is just a directory the app owns.
+    private func secondInstanceDefinition() -> ZoomInstance {
+        if let existing = instances.first(where: { !$0.isDefault }) {
+            return existing
+        }
+        let id = "instance-2"
+        let containerDir = (NSHomeDirectory() as NSString)
+            .appendingPathComponent("Library/Application Support/1132Fixer/ZoomInstances/\(id)")
+        return ZoomInstance(
+            id: id,
+            label: "Second Instance",
+            appPath: (containerDir as NSString).appendingPathComponent("zoom.us.app"),
+            bundleIdentifier: "\(ZoomInstance.defaultBundleIdentifier).\(id)",
+            isDefault: false,
+            homeDirectoryOverride: (containerDir as NSString).appendingPathComponent("Home")
+        )
+    }
+
+    private func registerInstanceIfNeeded(_ instance: ZoomInstance) {
+        guard !instances.contains(where: { $0.id == instance.id }) else { return }
+        instances.append(instance)
+        ZoomInstanceStore.save(instances.filter { !$0.isDefault })
+    }
+
+    /// Duplicates (if needed), isolates, and launches a second Zoom instance
+    /// alongside whatever is already running — unlike `startZoom()`, this
+    /// never stops the default instance or any other instance, only its own.
+    /// Still launches exclusively through sandbox-exec (see
+    /// `ShellCommands.makeLaunchZoomCommand`); there is no non-sandboxed path
+    /// for any instance.
+    ///
+    /// Known limitations surfaced to the user in the UI, not silently
+    /// papered over: only ad-hoc signed (Gatekeeper would reject it via
+    /// Finder/`open`, though the sandbox-exec launch path bypasses that);
+    /// only one instance can hold the physical camera live at a time;
+    /// running multiple simultaneous logged-in sessions may not comply with
+    /// Zoom's terms depending on account/license.
+    func startSecondZoomInstance() {
+        lastRunResults = nil
+        let instance = secondInstanceDefinition()
+        initProgress(steps: [
+            ("duplicate", "Duplicate & Sign Zoom"),
+            ("prepareHome", "Prepare Isolated Data"),
+            ("mediaAccess", "Camera & Mic"),
+            ("launch", "Launch Second Instance"),
+        ])
+        runTask("Start Second Zoom Instance") {
+            var results: [StepResult] = []
+
+            // 1. Duplicate & sign (idempotent — skip if already provisioned).
+            self.markStepRunning("duplicate")
+            self.appendLog("Step: Duplicate and ad-hoc sign a second Zoom instance")
+            do {
+                if !FileManager.default.fileExists(atPath: instance.binaryPath) {
+                    let output = try await self.runProcess(
+                        stepName: "Duplicate & sign Zoom",
+                        executable: Constants.bashPath,
+                        arguments: ["-c", ShellCommands.makeDuplicateAndSignZoomBundleCommand(
+                            sourceAppPath: ZoomLocation.appPath,
+                            destinationAppPath: instance.appPath,
+                            newBundleIdentifier: instance.bundleIdentifier,
+                            newDisplayName: instance.label
+                        )],
+                        timeout: 90
+                    )
+                    self.markStepDone("duplicate", succeeded: true)
+                    results.append(.init(id: "duplicate", name: "Duplicate & Sign Zoom", succeeded: true, detail: output.isEmpty ? nil : output))
+                } else {
+                    self.markStepSkipped("duplicate")
+                    results.append(.init(id: "duplicate", name: "Duplicate & Sign Zoom", succeeded: true, detail: "Already provisioned at \(instance.appPath)"))
+                }
+                self.registerInstanceIfNeeded(instance)
+            } catch {
+                self.markStepDone("duplicate", succeeded: false)
+                results.append(.init(id: "duplicate", name: "Duplicate & Sign Zoom", succeeded: false, detail: error.localizedDescription))
+                self.lastRunResults = results
+                throw error // Fatal: nothing to launch without a signed bundle.
+            }
+
+            // 2. Prepare an isolated $HOME so this instance's Zoom login/data
+            // does not collide with the default instance's real home.
+            self.markStepRunning("prepareHome")
+            self.appendLog("Step: Prepare isolated data directory for second instance")
+            do {
+                let output = try await self.runProcess(
+                    stepName: "Prepare isolated data directory",
+                    executable: Constants.bashPath,
+                    arguments: ["-c", ShellCommands.makePrepareInstanceHomeDirectoryCommand(
+                        homeDirectory: instance.effectiveHomeDirectory,
+                        realHomeDirectory: NSHomeDirectory()
+                    )]
+                )
+                self.markStepDone("prepareHome", succeeded: true)
+                results.append(.init(id: "prepareHome", name: "Prepare Isolated Data", succeeded: true, detail: output.isEmpty ? nil : output))
+            } catch {
+                self.markStepDone("prepareHome", succeeded: false)
+                results.append(.init(id: "prepareHome", name: "Prepare Isolated Data", succeeded: false, detail: error.localizedDescription))
+                self.appendLog("Warning: \(error.localizedDescription)")
+            }
+
+            // 3. Camera/mic: 1132 Fixer (not Zoom) is the TCC-responsible
+            // process for any sandbox-exec'd Zoom binary, so this is
+            // identical for every instance — no per-instance authorization.
+            self.markStepRunning("mediaAccess")
+            self.appendLog("Step: Check camera and microphone access")
+            do {
+                let detail = try await self.ensureMediaAccessForSandboxedZoom()
+                self.markStepDone("mediaAccess", succeeded: true)
+                results.append(.init(id: "mediaAccess", name: "Camera & Mic", succeeded: true, detail: detail))
+            } catch {
+                self.markStepDone("mediaAccess", succeeded: false)
+                results.append(.init(id: "mediaAccess", name: "Camera & Mic", succeeded: false, detail: error.localizedDescription))
+                self.appendLog("Warning: \(error.localizedDescription)")
+            }
+
+            // 4. Launch — sandbox-exec only, with stop/process-matching
+            // scoped to this instance's bundle path so the default instance
+            // (or any other instance) already running is never touched.
+            self.workflowState = .launchingZoom
+            self.markStepRunning("launch")
+            self.appendLog("Step: Launch second Zoom instance (sandbox mode)")
+            do {
+                let output = try await self.runProcess(
+                    stepName: "Launch second Zoom instance",
+                    executable: Constants.bashPath,
+                    arguments: ["-c", ShellCommands.makeLaunchZoomCommand(
+                        zoomBinaryPath: instance.binaryPath,
+                        zoomBinaryExists: FileManager.default.fileExists(atPath: instance.binaryPath),
+                        homeDirectory: instance.effectiveHomeDirectory,
+                        stopScopeBundlePath: instance.appPath
+                    )],
+                    timeout: 120
+                )
+                self.markStepDone("launch", succeeded: true)
+                results.append(.init(id: "launch", name: "Launch Second Instance", succeeded: true, detail: output.isEmpty ? nil : output))
+            } catch {
+                self.markStepDone("launch", succeeded: false)
+                results.append(.init(id: "launch", name: "Launch Second Instance", succeeded: false, detail: error.localizedDescription))
+                self.lastRunResults = results
+                throw error // Launch failure is fatal
+            }
+
+            self.lastRunResults = results
+
+            let allSucceeded = results.allSatisfy(\.succeeded)
+            let failedSteps = results.filter { !$0.succeeded }.map(\.name)
+            let summaryParts = results.map { step in
+                "\(step.succeeded ? "OK" : "WARN") \(step.name)\(step.detail.map { ": \($0.prefix(80))" } ?? "")"
+            }
+
+            let header = allSucceeded
+                ? "Second instance started."
+                : "Second instance started with warnings: \(failedSteps.joined(separator: ", "))"
 
             return header + "\n" + summaryParts
                 .joined(separator: "\n")
@@ -1120,6 +1294,12 @@ struct ContentView: View {
                     onReset: { vm.resetZoomLocation() }
                 )
 
+                SecondInstancePanel(
+                    isDisabled: vm.isRunning,
+                    isProvisioned: vm.instances.contains(where: { !$0.isDefault }),
+                    onStart: { vm.startSecondZoomInstance() }
+                )
+
                 HStack(spacing: 14) {
                     ActionCard(
                         title: "Start Zoom",
@@ -1667,6 +1847,63 @@ private struct ZoomLocationPanel: View {
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(Color.white.opacity(0.12), lineWidth: 1)
+        )
+    }
+}
+
+/// Advanced, opt-in action: duplicates Zoom into an isolated, ad-hoc-signed
+/// copy and launches it in sandbox mode alongside whatever Zoom instance is
+/// already running. Experimental — the caveats below are surfaced up front
+/// rather than discovered as bugs.
+private struct SecondInstancePanel: View {
+    let isDisabled: Bool
+    let isProvisioned: Bool
+    let onStart: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label("Advanced: Second Zoom Instance", systemImage: "square.stack.3d.up.fill")
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                Spacer()
+                Text("Experimental")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.orange.opacity(0.32))
+                    )
+            }
+
+            Text("Duplicates Zoom into a separate, ad-hoc-signed copy and launches it in sandbox mode alongside your current Zoom, so you can be signed into two accounts at once. Only one instance can use the camera live at a time; the other still runs. This may not comply with Zoom's terms depending on your account/license — use at your own discretion.")
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundStyle(.white.opacity(0.75))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button(action: onStart) {
+                Label(
+                    isProvisioned ? "Launch Second Instance" : "Duplicate & Launch Second Instance",
+                    systemImage: "plus.square.on.square"
+                )
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
+            .disabled(isDisabled)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(.ultraThinMaterial.opacity(0.7))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.orange.opacity(0.35), lineWidth: 1)
         )
     }
 }
