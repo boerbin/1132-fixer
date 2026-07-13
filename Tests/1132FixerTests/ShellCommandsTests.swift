@@ -471,6 +471,24 @@ struct ShellCommandsTests {
         #expect(cmd.contains("codesign --verify"))
     }
 
+    @Test func makeDuplicateAndSignZoomBundleCommandRemovesUpdaterHelpersBeforeSigning() {
+        let cmd = ShellCommands.makeDuplicateAndSignZoomBundleCommand(
+            sourceAppPath: "/Applications/zoom.us.app",
+            destinationAppPath: "/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/zoom.us.app",
+            newBundleIdentifier: "us.zoom.xos.instance-2",
+            newDisplayName: "Second Instance"
+        )
+        #expect(cmd.contains("Contents/Library/LaunchAgents/ZoomUpdater.app"))
+        #expect(cmd.contains("Contents/Library/LaunchAgents/ArchUpdater.app"))
+        let removalRange = cmd.range(of: "ZoomUpdater.app")
+        let codesignRange = cmd.range(of: "/usr/bin/codesign --force --deep -s -")
+        if let removalRange, let codesignRange {
+            #expect(removalRange.lowerBound < codesignRange.lowerBound, "updater helpers must be removed before signing")
+        } else {
+            Issue.record("Expected both updater removal and codesign to be present")
+        }
+    }
+
     // MARK: - Instance Home Directory Preparation
 
     @Test func makePrepareInstanceHomeDirectoryCommandSymlinksSharedFolders() {

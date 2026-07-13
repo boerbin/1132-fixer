@@ -737,6 +737,18 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
         /bin/rm -rf "$destination_app"
         /bin/cp -R "$source_app" "$destination_app"
 
+        # Remove Zoom's bundled auto-updater helpers. zoom.us forks these
+        # directly at launch (not via launchd, so the default instance's
+        # updater-disabling step doesn't reach them here); on a duplicated,
+        # ad-hoc re-signed bundle they reliably fail to load their
+        # cmmbiz.framework dependency and crash immediately, surfacing as a
+        # "Zoom quit unexpectedly" dialog on every launch (verified via
+        # repeated ZoomUpdater crash reports in DiagnosticReports). Deleting
+        # them means the fork+exec just fails silently instead.
+        /bin/rm -rf \
+          "$destination_app/Contents/Library/LaunchAgents/ZoomUpdater.app" \
+          "$destination_app/Contents/Library/LaunchAgents/ArchUpdater.app"
+
         # Strip extended attributes (e.g. com.apple.provenance) copied from
         # the source bundle; codesign refuses to sign a bundle carrying them.
         /usr/bin/xattr -cr "$destination_app"
