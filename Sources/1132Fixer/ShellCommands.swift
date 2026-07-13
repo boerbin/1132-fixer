@@ -606,8 +606,16 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
         let processPresentCheck = stopScopeBundlePath.map { "/usr/bin/pgrep -f \(shellSingleQuote($0)) >/dev/null 2>&1" }
             ?? #"/usr/bin/pgrep -x "zoom.us" >/dev/null 2>&1"#
         let stopProcessesBody = makeStopZoomProcessesCommand(scopedToBundlePath: stopScopeBundlePath)
+        // No outer `/bin/bash -c '...'` wrapper here: the caller already runs
+        // this whole string via `Process(executable: /bin/bash, arguments:
+        // ["-c", <this string>])`. Wrapping it in another single-quoted
+        // `bash -c` would nest single quotes inside an already-open single
+        // quote, which silently closes it at the first embedded `'` and
+        // word-splits any interpolated path on whitespace — invisible for
+        // "/Applications/zoom.us.app" (no spaces) but corrupts any path
+        // under "Library/Application Support/..." (verified: produced a
+        // silently-truncated, no-op script that still exited 0).
         return """
-        /bin/bash -c '
         set -u
 
         zoom_binary=\(shellSingleQuote(zoomBinaryPath))
@@ -678,7 +686,6 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
 
         echo "Heuristic: sandbox launch stabilized = no"
         exit 1
-        '
         """
     }
 
@@ -750,8 +757,9 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
     /// launches with, so its login/data state (Application Support, Caches,
     /// Preferences, Logs, Saved Application State) never collides with the
     /// real home directory or another instance's. File-picker-relevant
-    /// folders are symlinked back to the real home so Zoom's Open/Save
-    /// dialogs still see the user's actual files.
+    /// folders, and the login keychain (required or Zoom fails with "Could
+    /// not find the keychain to store 'Zoom'" — verified on-device), are
+    /// symlinked back to the real home.
     static func makePrepareInstanceHomeDirectoryCommand(homeDirectory: String, realHomeDirectory: String) -> String {
         let home = shellSingleQuote(homeDirectory)
         let realHome = shellSingleQuote(realHomeDirectory)
@@ -764,6 +772,16 @@ Turn off your VPN, wait a few seconds for your normal connection to restore, and
             /bin/ln -s "$real_home/$shared" "$home/$shared" 2>/dev/null || true
           fi
         done
+
+        # Share the real login keychain: without a Library/Keychains, Zoom
+        # fails with "Could not find the keychain to store 'Zoom'" (macOS
+        # keychain lookup needs a real keychain database, not just an empty
+        # directory). This means keychain items are NOT instance-isolated
+        # like Application Support/Caches/Preferences are — both instances
+        # share the same real keychain.
+        if [ ! -e "$home/Library/Keychains" ]; then
+          /bin/ln -s "$real_home/Library/Keychains" "$home/Library/Keychains" 2>/dev/null || true
+        fi
         """
     }
 }

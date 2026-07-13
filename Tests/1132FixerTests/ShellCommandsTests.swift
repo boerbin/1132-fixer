@@ -5,6 +5,54 @@ import Testing
 @Suite("ShellCommands")
 struct ShellCommandsTests {
 
+    // Regression test for a real bug (found on-device): without a
+    // Library/Keychains, Zoom fails to launch with "Could not find the
+    // keychain to store 'Zoom'" inside the isolated instance home.
+    @Test func makePrepareInstanceHomeDirectoryCommandSymlinksKeychains() {
+        let cmd = ShellCommands.makePrepareInstanceHomeDirectoryCommand(
+            homeDirectory: "/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/Home",
+            realHomeDirectory: "/Users/me"
+        )
+        #expect(cmd.contains("Library/Keychains"))
+        #expect(cmd.contains(#"/bin/ln -s "$real_home/Library/Keychains" "$home/Library/Keychains""#))
+    }
+
+    // Regression test for a real bug: makeLaunchZoomCommand used to wrap its
+    // script in an extra `/bin/bash -c '...'`, and since the caller already
+    // runs the whole returned string via `Process(bash, ["-c", <string>])`,
+    // any shellSingleQuote'd value spliced inside that already-open outer
+    // single quote silently closed it at the first embedded `'`, dropping
+    // out of quoting and word-splitting the rest on whitespace. Invisible
+    // for "/Applications/zoom.us.app" (no spaces); with a real Mac, verified
+    // to silently truncate/corrupt into a no-op script (exit 0, zero output)
+    // for any path under "Library/Application Support/...".
+    @Test func makeLaunchZoomCommandHandlesPathsWithSpaces() throws {
+        let bundlePath = "/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/zoom.us.app"
+        let binaryPath = ShellCommands.zoomBinaryPath(forAppPath: bundlePath)
+        let home = "/Users/me/Library/Application Support/1132Fixer/ZoomInstances/instance-2/Home"
+        let cmd = ShellCommands.makeLaunchZoomCommand(
+            zoomBinaryPath: binaryPath,
+            zoomBinaryExists: true,
+            homeDirectory: home,
+            stopScopeBundlePath: bundlePath
+        )
+
+        #expect(!cmd.contains("/bin/bash -c '"))
+        #expect(cmd.contains("zoom_binary='\(binaryPath)'"))
+        #expect(cmd.contains("export HOME='\(home)'"))
+        #expect(cmd.contains("pgrep -f '\(bundlePath)'"))
+
+        // Confirm the real shell parses it as valid, non-corrupted syntax.
+        let syntaxCheck = Process()
+        syntaxCheck.executableURL = URL(fileURLWithPath: "/bin/bash")
+        syntaxCheck.arguments = ["-n", "-c", cmd]
+        syntaxCheck.standardOutput = Pipe()
+        syntaxCheck.standardError = Pipe()
+        try syntaxCheck.run()
+        syntaxCheck.waitUntilExit()
+        #expect(syntaxCheck.terminationStatus == 0)
+    }
+
     // MARK: - Shell Quoting
 
     @Test func shellSingleQuoteSimple() {
