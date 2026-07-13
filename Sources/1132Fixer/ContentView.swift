@@ -153,6 +153,12 @@ final class AppViewModel: ObservableObject {
         [ZoomInstance.default] + ZoomInstanceStore.load()
     }()
 
+    /// A `zoommtg://`/`zoomus://` meeting link 1132 Fixer intercepted (once
+    /// registered as the deep-link handler, see `registerAsDeepLinkHandlerIfNeeded`)
+    /// and is waiting for the user to pick an instance for, via
+    /// `JoinMeetingPickerSheet`.
+    @Published var pendingMeetingURL: URL?
+
     func startZoom() {
         lastRunResults = nil
         initProgress(steps: [
@@ -418,6 +424,7 @@ final class AppViewModel: ObservableObject {
                     results.append(.init(id: "duplicate", name: "Duplicate & Sign Zoom", succeeded: true, detail: "Already provisioned at \(instance.appPath)"))
                 }
                 self.registerInstanceIfNeeded(instance)
+                self.registerAsDeepLinkHandlerIfNeeded()
             } catch {
                 self.markStepDone("duplicate", succeeded: false)
                 results.append(.init(id: "duplicate", name: "Duplicate & Sign Zoom", succeeded: false, detail: error.localizedDescription))
@@ -502,6 +509,97 @@ final class AppViewModel: ObservableObject {
 
             return header + "\n" + summaryParts
                 .joined(separator: "\n")
+        }
+    }
+
+    // MARK: - Meeting Link Dispatch (Advanced)
+
+    private static let deepLinkSchemes = ["zoommtg", "zoomus"]
+    private static let deepLinkHandlerRegisteredKey = "hasRegisteredDeepLinkHandler"
+
+    /// Registers 1132 Fixer as the default handler for `zoommtg`/`zoomus`
+    /// meeting links, once, the first time the user provisions an
+    /// additional instance — never unconditionally on launch, so a user who
+    /// never touches multi-instance keeps today's default Zoom link
+    /// behavior untouched. Verified via a feasibility spike that this
+    /// succeeds silently on this macOS version (no system permission
+    /// prompt) and only affects these two schemes, not callto/tel/mailto/sip
+    /// (which Zoom also claims but which belong to other apps).
+    private func registerAsDeepLinkHandlerIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: Self.deepLinkHandlerRegisteredKey) else { return }
+        let appURL = Bundle.main.bundleURL
+        for scheme in Self.deepLinkSchemes {
+            NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: scheme) { [weak self] error in
+                guard let error else { return }
+                Task { @MainActor in
+                    self?.appendLog("Warning: Could not register as the handler for \(scheme) links: \(error.localizedDescription)")
+                }
+            }
+        }
+        defaults.set(true, forKey: Self.deepLinkHandlerRegisteredKey)
+        appendLog("1132 Fixer is now the default handler for zoommtg/zoomus meeting links, so you can choose which instance to join a meeting with.")
+    }
+
+    private func isInstanceRunning(_ instance: ZoomInstance) async -> Bool {
+        let output = (try? await runProcess(
+            stepName: "Check \(instance.label) running",
+            executable: Constants.bashPath,
+            arguments: ["-c", "/usr/bin/pgrep -f \(ShellCommands.shellSingleQuote(instance.appPath)) >/dev/null 2>&1 && echo running || echo stopped"]
+        ))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return output == "running"
+    }
+
+    /// Delivers an intercepted `zoommtg://`/`zoomus://` meeting link to the
+    /// chosen instance. Launches it first (sandbox-exec only, reusing
+    /// `makeLaunchZoomCommand` — the exact path `startSecondZoomInstance()`
+    /// already uses) if it isn't already running. Delivery itself uses
+    /// `NSWorkspace.open(withApplicationAt:)`, which was verified in a
+    /// feasibility spike to reuse an already-running sandboxed process (same
+    /// PID before/after) rather than spawning a new, unsandboxed launch —
+    /// this is the one thing that must never regress here, since it would
+    /// otherwise violate the hard "sandbox mode only" rule.
+    func joinMeeting(url: URL, using instance: ZoomInstance) async {
+        guard !isRunning else {
+            appendLog("Another task is already running; try joining again once it finishes.")
+            return
+        }
+        isRunning = true
+        defer { isRunning = false }
+
+        appendLog("=== Join Meeting (\(instance.label)) ===")
+
+        if await !isInstanceRunning(instance) {
+            appendLog("Step: \(instance.label) is not running; launching it in sandbox mode first")
+            do {
+                _ = try await runProcess(
+                    stepName: "Launch \(instance.label) for meeting join",
+                    executable: Constants.bashPath,
+                    arguments: ["-c", ShellCommands.makeLaunchZoomCommand(
+                        zoomBinaryPath: instance.binaryPath,
+                        zoomBinaryExists: FileManager.default.fileExists(atPath: instance.binaryPath),
+                        homeDirectory: instance.homeDirectoryOverride,
+                        stopScopeBundlePath: instance.isDefault ? nil : instance.appPath
+                    )],
+                    timeout: 120
+                )
+            } catch {
+                appendLog("Error: Could not launch \(instance.label): \(error.localizedDescription)")
+                appendLog("=== Failed ===")
+                return
+            }
+        }
+
+        let appURL = URL(fileURLWithPath: instance.appPath)
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        do {
+            let app = try await NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config)
+            appendLog("Delivered meeting link to \(instance.label) (pid \(app.processIdentifier)).")
+            appendLog("=== Completed ===")
+        } catch {
+            appendLog("Error: Could not deliver meeting link to \(instance.label): \(error.localizedDescription)")
+            appendLog("=== Failed ===")
         }
     }
 
@@ -1249,7 +1347,15 @@ If your network connection is disrupted after this step:
 }
 
 struct ContentView: View {
-    @StateObject private var vm = AppViewModel()
+    // Injected from Fixer1132App as a single shared instance, not created
+    // per-window. WindowGroup can spawn an additional window (each with its
+    // own ContentView) in response to an external "open URL" Apple Event
+    // (e.g. a zoommtg:// meeting link) — if each window owned its own
+    // @StateObject AppViewModel, those extra windows would show completely
+    // independent, out-of-sync app state instead of the one the user is
+    // already looking at. See Fixer1132App's window de-duplication logic,
+    // which closes any such extra windows outright.
+    @ObservedObject var vm: AppViewModel
     private let repositoryURL = URL(string: "https://github.com/PrimeUpYourLife/1132-fixer")!
     private let websiteURL = URL(string: "https://1132-fixer.xyz")!
     private let appVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "dev"
@@ -1350,6 +1456,25 @@ struct ContentView: View {
         }
         .frame(minWidth: 620, minHeight: 520)
         .onAppear { vm.runPreflight() }
+        .onOpenURL { url in
+            vm.pendingMeetingURL = url
+        }
+        .sheet(isPresented: Binding(
+            get: { vm.pendingMeetingURL != nil },
+            set: { isPresented in if !isPresented { vm.pendingMeetingURL = nil } }
+        )) {
+            if let url = vm.pendingMeetingURL {
+                JoinMeetingPickerSheet(
+                    url: url,
+                    instances: vm.instances,
+                    onJoin: { instance in
+                        vm.pendingMeetingURL = nil
+                        Task { await vm.joinMeeting(url: url, using: instance) }
+                    },
+                    onCancel: { vm.pendingMeetingURL = nil }
+                )
+            }
+        }
         .task {
             // Only check for updates in packaged apps that have a real version.
             guard appVersion != "dev" else { return }
@@ -1478,6 +1603,69 @@ private struct BugReportFormSheet: View {
                 Button(isSubmitting ? "Sending..." : "Send Report", action: onSubmit)
                     .keyboardShortcut(.defaultAction)
                     .disabled(isSubmitting)
+            }
+        }
+        .padding(18)
+        .frame(width: 460)
+    }
+}
+
+/// Shown when 1132 Fixer intercepts a `zoommtg://`/`zoomus://` meeting link
+/// (after it's registered as the handler — see
+/// `AppViewModel.registerAsDeepLinkHandlerIfNeeded`), letting the user pick
+/// which Zoom instance/account to join the meeting with.
+private struct JoinMeetingPickerSheet: View {
+    let url: URL
+    let instances: [ZoomInstance]
+    let onJoin: (ZoomInstance) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Join Meeting")
+                .font(.system(size: 18, weight: .bold, design: .rounded))
+
+            Text("Choose which Zoom instance to join this meeting with.")
+                .font(.system(size: 12, weight: .medium, design: .rounded))
+                .foregroundStyle(.secondary)
+
+            Text(url.absoluteString)
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+
+            VStack(spacing: 8) {
+                ForEach(instances) { instance in
+                    Button(action: { onJoin(instance) }) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(instance.label)
+                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                Text(instance.appPath)
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.right.circle.fill")
+                        }
+                        .contentShape(Rectangle())
+                        .padding(10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.black.opacity(0.06))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: onCancel)
             }
         }
         .padding(18)
