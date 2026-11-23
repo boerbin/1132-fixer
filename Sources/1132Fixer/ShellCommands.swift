@@ -172,7 +172,18 @@ enum ShellCommands {
     done
     """#
 
-    static let refreshDNSAppleScript = #"do shell script "/usr/bin/dscacheutil -flushcache; /usr/bin/killall -HUP mDNSResponder" with administrator privileges"#
+    static func makeResetAndRefreshDNSCommand(homeDirectory: String) -> String {
+        """
+        (
+        \(makeResetZoomDataCommand(homeDirectory: homeDirectory))
+        )
+        reset_status=$?
+        /usr/bin/dscacheutil -flushcache
+        dns_status=$?
+        /usr/bin/killall -HUP mDNSResponder || dns_status=$?
+        printf '\n__1132_RESET_STATUS__=%s\n__1132_DNS_STATUS__=%s\n' "$reset_status" "$dns_status"
+        """
+    }
 
     static func makeResetZoomDataCommand(homeDirectory: String) -> String {
         let home = shellSingleQuote(homeDirectory)
@@ -211,7 +222,8 @@ enum ShellCommands {
         let home = shellSingleQuote(homeDirectory)
         return """
         home=\(home)
-        backup_dir="$home/Library/Application Support/1132Fixer/Backups/\(timestamp)"
+        backups_root="$home/Library/Application Support/1132Fixer/Backups"
+        backup_dir="$backups_root/\(timestamp)"
         mkdir -p "$backup_dir"
         for src in \
           "$home/Library/Application Support/zoom.us" \
@@ -220,6 +232,20 @@ enum ShellCommands {
           "$home/Library/Saved Application State/us.zoom.xos.savedState"; do
           [ -e "$src" ] && cp -a "$src" "$backup_dir/" 2>/dev/null || true
         done
+
+        backup_count=0
+        for backup in "$backups_root"/*; do
+          [ -d "$backup" ] || continue
+          backup_count=$((backup_count + 1))
+        done
+        backups_to_delete=$((backup_count - 3))
+        for backup in "$backups_root"/*; do
+          [ "$backups_to_delete" -gt 0 ] || break
+          [ -d "$backup" ] || continue
+          rm -rf "$backup"
+          backups_to_delete=$((backups_to_delete - 1))
+        done
+
         echo "$backup_dir"
         """
     }

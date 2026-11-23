@@ -26,13 +26,11 @@ struct Fixer1132App: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup("1132 Fixer") {
             ContentView(vm: vm)
                 .onAppear { closeDuplicateWindows() }
         }
         .windowResizability(.contentMinSize)
-        .windowToolbarStyle(.unified(showsTitle: false))
-        .windowStyle(.hiddenTitleBar)
     }
 
     /// 1132 Fixer is a single-window utility app. WindowGroup, by default,

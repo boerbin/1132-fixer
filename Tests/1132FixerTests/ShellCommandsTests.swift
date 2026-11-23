@@ -294,6 +294,20 @@ struct ShellCommandsTests {
         #expect(cmd.contains("exit \"$remaining\""))
     }
 
+    // The backup script keeps the upstream `backups_root` variable (used by the
+    // prune-old-backups loop) but must derive it from the *provided* home
+    // directory, not from `$HOME`. The isolated second Zoom instance runs with
+    // its own home, so a `$HOME`-based root would prune and write the wrong
+    // instance's backups.
+    @Test func makeBackupZoomDataCommandUsesProvidedHomeForBackupsRoot() {
+        let cmd = ShellCommands.makeBackupZoomDataCommand(homeDirectory: "/Users/test user")
+        #expect(cmd.contains("home='/Users/test user'"))
+        #expect(cmd.contains(#"backups_root="$home/Library/Application Support/1132Fixer/Backups""#))
+        #expect(!cmd.contains("$HOME/Library/Application Support/1132Fixer"))
+        #expect(cmd.contains(#"backup_dir="$backups_root/"#))
+        #expect(cmd.contains(#"for backup in "$backups_root"/*"#))
+    }
+
     @Test func zoomSandboxProfileAllowsCameraAndMicrophone() {
         #expect(ShellCommands.zoomSandboxProfile.contains("(allow device-camera)"))
         #expect(ShellCommands.zoomSandboxProfile.contains("(allow device-microphone)"))
