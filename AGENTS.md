@@ -7,20 +7,29 @@
 
 ## Repository Layout
 - `Package.swift`: package definition and executable target config
-- `Sources/1132Fixer/1132FixerApp.swift`: app entry point
+- `Sources/1132Fixer/1132FixerApp.swift`: app entry point, window de-duplication
 - `Sources/1132Fixer/ContentView.swift`: UI + command execution logic
+- `Sources/1132Fixer/ShellCommands.swift`: shell command construction and quoting
+- `Sources/1132Fixer/DiagnosticsCollector.swift`: diagnostics report assembly
+- `Sources/1132Fixer/BugReportService.swift`: bug report submission
+- `Sources/1132Fixer/UpdateChecker.swift`: GitHub release update check
+- `Sources/1132Fixer/Info.plist`, `Sources/1132Fixer/1132Fixer.entitlements`: bundle metadata and sandbox entitlements (excluded from the executable target; a real `.app` bundle is required for correct TCC camera/mic behavior)
 - `Sources/1132Fixer/Resources/AppIcon.png`: app icon resource
+- `Tests/1132FixerTests/`: `ShellCommands` and `SemVer` test suites
+- `scripts/build-local-app.sh`: local signed `.app` build for on-device testing
+- `scripts/build-universal-dmg.sh`: release universal DMG build (signing + notarization)
 
 ## Development Commands
 - Run app: `swift run`
 - Debug build: `swift build`
 - Release build: `swift build -c release`
 - Release binary: `.build/release/1132 Fixer`
+- Tests: `swift test`
  
 ## Quick Summary
-- **Versioning:** Update `VERSION` for code changes; avoid duplicate bumps.
+- **Versioning:** Update `VERSION` for code changes; avoid duplicate bumps. This fork uses a 4-component version — upstream version plus a local revision component (e.g. upstream `1.7.6` → `1.7.6.1`). Keep the upstream version visible in the first three components and bump only the fourth for local-only changes.
 - **Compatibility:** Target Swift 5.9 and macOS 13; use SwiftUI for UI work.
-- **Validation:** Run `swift build` and `swift run` as appropriate before committing.
+- **Validation:** Run `swift build`, `swift test`, and `swift run` as appropriate before committing.
 
 ## Compatibility Requirements
 - Keep code compatible with Swift 5.9 and macOS 13 APIs.
@@ -40,6 +49,8 @@
 - Do not add fallback logic that launches Zoom outside sandbox mode.
 - Camera settings must remain compatible with sandbox mode.
 - Any future changes touching Zoom launch, restart, repair, camera permissions, or camera settings must preserve sandbox-mode behavior.
+- The duplicated second Zoom instance must launch through the same sandboxed path (`makeLaunchZoomCommand`); never give it a separate non-sandboxed launch route.
+- The `zoommtg`/`zoomus` deep-link handler must only be registered while provisioning the second instance, never unconditionally at launch, and must not claim other URL schemes (`callto`, `tel`, `mailto`, `sip`).
 
 ## Code Review Guidelines
 - Prefer small, focused changes over broad refactors.
@@ -53,6 +64,7 @@
 ## Validation
  - After edits, run at least: `swift build`.
  - If UI or runtime behavior changed, also run: `swift run` and verify no immediate startup errors.
+ - If `ShellCommands` or version handling changed, also run: `swift test`.
  - If `swift build` or `swift run` fails, analyze the error message, fix syntax or dependency issues, and retry the relevant command.
 
 Escalation guidance:
